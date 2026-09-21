@@ -61,6 +61,6 @@ where = ["src"]
 include = ["amcpy*"]
 
 [tool.pytest.ini_options]
-testpaths = ["src/amcpy"]
-python_files = ["test_*.py", "*_test.py", "features.py"]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
 python_functions = ["test_*"]
