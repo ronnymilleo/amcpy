@@ -1,379 +1,277 @@
-"""Neural network model definition and training for AMC.
-
-PyTorch-based replacement for the original TensorFlow/Keras implementation.
-"""
+"""Train and persist an AMC classifier together with its preprocessing contract."""
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
+import json
+import math
 import uuid
-from pathlib import Path
-from typing import Optional
 
 import numpy as np
-import pandas as pd
-import scipy.io
-import seaborn as sns
 import torch
-import torch.nn as nn
 from matplotlib import pyplot as plt
-from sklearn.metrics import accuracy_score
+from sklearn.preprocessing import StandardScaler
+from torch import nn
 
 from amcpy.config import Config
-
-# ---------------------------------------------------------------------------
-# PyTorch model
-# ---------------------------------------------------------------------------
+from amcpy.dataset import FeatureDataset
+from amcpy.preprocessing import PreparedData, select_features
 
 
 class AMCClassifier(nn.Module):
-    """Fully-connected classifier for Automatic Modulation Classification.
-
-    Architecture (matching the original TF model):
-        Input → Dense(n_features, ReLU) → Dropout →
-                Dense(hl1, ReLU) → Dropout →
-                Dense(hl2, ReLU) → Dropout →
-                Dense(hl3, ReLU) → Dropout →
-                Dense(n_classes, Softmax)
-    """
+    """Fully connected classifier returning logits for CrossEntropyLoss."""
 
     def __init__(
-        self,
-        n_features: int,
-        n_classes: int,
-        hl1: int = 26,
-        hl2: int = 29,
-        hl3: int = 30,
-        dropout: float = 0.4,
-        activation: str = "relu",
+        self, n_features: int, n_classes: int, hl1: int = 26, hl2: int = 29,
+        hl3: int = 30, dropout: float = 0.4, activation: str = "relu",
     ) -> None:
         super().__init__()
-
-        act_cls: type[nn.Module] = {
-            "relu": nn.ReLU,
-            "tanh": nn.Tanh,
-            "sigmoid": nn.Sigmoid,
-        }.get(activation, nn.ReLU)
-
-        self.layers = nn.Sequential(
-            nn.Linear(n_features, hl1),
-            nn.BatchNorm1d(hl1),
-            act_cls(),
-            nn.Dropout(dropout),
-            nn.Linear(hl1, hl2),
-            nn.BatchNorm1d(hl2),
-            act_cls(),
-            nn.Dropout(dropout),
-            nn.Linear(hl2, hl3),
-            nn.BatchNorm1d(hl3),
-            act_cls(),
-            nn.Dropout(dropout),
-            nn.Linear(hl3, n_classes),
-            nn.Softmax(dim=1),
-        )
+        activations = {"relu": nn.ReLU, "tanh": nn.Tanh, "sigmoid": nn.Sigmoid}
+        if activation not in activations:
+            raise ValueError(f"Unsupported activation: {activation}")
+        self.architecture = {
+            "n_features": n_features, "n_classes": n_classes, "hl1": hl1,
+            "hl2": hl2, "hl3": hl3, "dropout": dropout, "activation": activation,
+        }
+        layers = []
+        for inputs, outputs in zip((n_features, hl1, hl2), (hl1, hl2, hl3)):
+            layers.extend([
+                nn.Linear(inputs, outputs), nn.BatchNorm1d(outputs),
+                activations[activation](), nn.Dropout(dropout),
+            ])
+        layers.append(nn.Linear(hl3, n_classes))
+        self.layers = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.layers(x)
 
 
-# ---------------------------------------------------------------------------
-# Training
-# ---------------------------------------------------------------------------
+def _to_tensor(values: np.ndarray) -> torch.Tensor:
+    return torch.from_numpy(np.asarray(values, dtype=np.float32))
 
 
-def _to_tensor(arr: np.ndarray, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Convert numpy array to torch tensor."""
-    return torch.from_numpy(np.asarray(arr, dtype=np.float32)).to(dtype)
+@dataclass
+class ModelArtifact:
+    model: AMCClassifier
+    scaler: StandardScaler
+    feature_ids: tuple[int, ...]
+    classes: tuple[str, ...]
+    dataset_id: str
+    train_ids: list[str]
+    test_ids: list[str]
+    min_snr_db: float | None
+
+    def prepare(self, dataset: FeatureDataset) -> PreparedData:
+        """Restore the exact saved split; never fit preprocessing during evaluation."""
+        if dataset.dataset_id != self.dataset_id or dataset.classes != self.classes:
+            raise ValueError("Model dataset does not match the feature cache; use the original dataset or retrain")
+        select_features(dataset, self.feature_ids)
+        rows = {sample_id: index for index, sample_id in enumerate(dataset.sample_ids)}
+        if len(rows) != len(dataset.sample_ids):
+            raise ValueError("Dataset sample IDs must be unique")
+        try:
+            train = np.array([rows[sample_id] for sample_id in self.train_ids], dtype=np.int64)
+            test = np.array([rows[sample_id] for sample_id in self.test_ids], dtype=np.int64)
+        except KeyError as exc:
+            raise ValueError("Saved split references missing dataset samples") from exc
+        if not len(train) or not len(test):
+            raise ValueError("Saved train and test splits must be nonempty")
+        if set(dataset.groups[train]) & set(dataset.groups[test]):
+            raise ValueError("Saved split contains overlapping frame groups")
+        return PreparedData(dataset, self.feature_ids, train, test, self.scaler)
 
 
-def train_model(
-    model: nn.Module,
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_test: np.ndarray,
-    y_test: np.ndarray,
-    cfg: Config,
-    device: torch.device | None = None,
-) -> tuple[nn.Module, str]:
-    """Train the AMC classifier.
-
-    Returns the trained model and its unique ID.
-    """
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    t_cfg = cfg.training
-    model_id = str(uuid.uuid4()).split("-")[0]
-    model = model.to(device)
-
-    x_train_t = _to_tensor(x_train).to(device)
-    y_train_t = torch.tensor(y_train, dtype=torch.long).to(device)
-    x_test_t = _to_tensor(x_test).to(device)
-    y_test_t = torch.tensor(y_test, dtype=torch.long).to(device)
-
-    # Optimiser selection
-    lr = t_cfg.learning_rate
-    if t_cfg.optimizer == "rmsprop":
-        optimizer = torch.optim.RMSprop(model.parameters(), lr=lr)
-    elif t_cfg.optimizer == "adam":
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    else:
-        optimizer = torch.optim.NAdam(model.parameters(), lr=lr)
-
-    criterion = nn.CrossEntropyLoss()
-    batch_size = t_cfg.batch_size
-    n_samples = x_train_t.shape[0]
-
-    history: dict[str, list[float]] = {
-        "loss": [],
-        "accuracy": [],
-        "val_loss": [],
-        "val_accuracy": [],
-    }
-
-    for epoch in range(t_cfg.epochs):
-        # --- Training ---
-        model.train()
-        perm = torch.randperm(n_samples, device=device)
-        epoch_loss = 0.0
-        correct = 0
-        total = 0
-
-        for i in range(0, n_samples, batch_size):
-            idx = perm[i : i + batch_size]
-            xb, yb = x_train_t[idx], y_train_t[idx]
-
-            optimizer.zero_grad(set_to_none=True)
-            pred = model(xb)
-            loss = criterion(pred, yb)
-            loss.backward()
-            optimizer.step()
-
-            epoch_loss += loss.item() * xb.size(0)
-            correct += (pred.argmax(1) == yb).sum().item()
-            total += xb.size(0)
-
-        history["loss"].append(epoch_loss / total)
-        history["accuracy"].append(correct / total)
-
-        # --- Validation ---
-        model.eval()
-        with torch.no_grad():
-            val_pred = model(x_test_t)
-            val_loss = criterion(val_pred, y_test_t).item()
-            val_acc = (val_pred.argmax(1) == y_test_t).float().mean().item()
-
-        history["val_loss"].append(val_loss)
-        history["val_accuracy"].append(val_acc)
-
-        print(
-            f"Epoch {epoch + 1:3d}/{t_cfg.epochs} | "
-            f"loss: {history['loss'][-1]:.4f} | "
-            f"acc: {history['accuracy'][-1]:.4f} | "
-            f"val_loss: {val_loss:.4f} | val_acc: {val_acc:.4f}"
-        )
-
-    # Save model
-    save_path = cfg.paths.trained_ann / f"model-{model_id}.pt"
-    torch.save(
-        {
-            "model_state_dict": model.state_dict(),
-            "model_id": model_id,
-            "config": cfg,
+def save_model(
+    model: AMCClassifier, model_id: str, prepared: PreparedData, cfg: Config,
+    min_snr_db: float | None,
+) -> None:
+    """Save tensors and plain metadata, avoiding pickled project/scaler objects."""
+    cfg.paths.ensure_dirs()
+    scaler = prepared.scaler
+    dataset = prepared.dataset
+    checkpoint = {
+        "version": 1,
+        "model_id": model_id,
+        "model_state_dict": {key: value.detach().cpu() for key, value in model.state_dict().items()},
+        "architecture": model.architecture,
+        "feature_ids": list(prepared.feature_ids),
+        "classes": list(dataset.classes),
+        "dataset_id": dataset.dataset_id,
+        "train_ids": dataset.sample_ids[prepared.train_indices].tolist(),
+        "test_ids": dataset.sample_ids[prepared.test_indices].tolist(),
+        "min_snr_db": min_snr_db,
+        "training": asdict(cfg.training),
+        "scaler": {
+            "mean": scaler.mean_.tolist(), "scale": scaler.scale_.tolist(),
+            "var": scaler.var_.tolist(), "n_samples_seen": int(scaler.n_samples_seen_),
         },
-        save_path,
-    )
-    print(f"\nModel saved → {save_path}")
+    }
+    path = cfg.paths.trained_ann / f"model-{model_id}.pt"
+    temporary = path.with_suffix(".pt.tmp")
+    torch.save(checkpoint, temporary)
+    temporary.replace(path)
+    print(f"Model saved: {path}")
 
-    # Quick evaluation
+
+def load_artifact(model_id: str, cfg: Config) -> ModelArtifact:
+    path = cfg.paths.trained_ann / f"model-{model_id}.pt"
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise ValueError("Cannot load model safely; legacy checkpoints require retraining with saved preprocessing") from exc
+    if checkpoint.get("version") != 1:
+        raise ValueError("Unsupported model version; legacy checkpoints require retraining")
+    model = AMCClassifier(**checkpoint["architecture"])
+    model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
-    with torch.no_grad():
-        train_pred = model(x_train_t)
-        train_acc = (train_pred.argmax(1) == y_train_t).float().mean().item()
-    print(f"Training accuracy: {train_acc:.4f}")
-
-    # Confusion matrix
-    _plot_confusion_matrix(model, x_test_t, y_test_t, model_id, cfg)
-    _plot_history(history, model_id, cfg)
-
-    return model, model_id
+    state = checkpoint["scaler"]
+    scaler = StandardScaler()
+    scaler.mean_ = np.asarray(state["mean"], dtype=np.float64)
+    scaler.scale_ = np.asarray(state["scale"], dtype=np.float64)
+    scaler.var_ = np.asarray(state["var"], dtype=np.float64)
+    scaler.n_features_in_ = len(scaler.mean_)
+    scaler.n_samples_seen_ = state["n_samples_seen"]
+    return ModelArtifact(
+        model, scaler, tuple(checkpoint["feature_ids"]), tuple(checkpoint["classes"]),
+        checkpoint["dataset_id"], checkpoint["train_ids"], checkpoint["test_ids"],
+        checkpoint["min_snr_db"],
+    )
 
 
 def load_model(model_id: str, cfg: Config) -> AMCClassifier:
-    """Load a saved model by ID."""
-    path = cfg.paths.trained_ann / f"model-{model_id}.pt"
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-
-    s = cfg.signals
-    f = cfg.features
-    model = AMCClassifier(
-        n_features=f.num_used,
-        n_classes=len(s.modulations_with_noise),
-        hl1=cfg.training.layer_size_hl1,
-        hl2=cfg.training.layer_size_hl2,
-        hl3=cfg.training.layer_size_hl3,
-        dropout=cfg.training.dropout,
-        activation=cfg.training.activation,
-    )
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model
+    return load_artifact(model_id, cfg).model
 
 
-# ---------------------------------------------------------------------------
-# Evaluation
-# ---------------------------------------------------------------------------
+def train_model(
+    model: AMCClassifier, prepared: PreparedData, cfg: Config,
+    device: torch.device | None = None, min_snr_db: float | None = 10.0,
+) -> tuple[AMCClassifier, str]:
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    settings = cfg.training
+    if settings.epochs < 1 or settings.batch_size < 2 or settings.learning_rate <= 0:
+        raise ValueError("Training requires epochs >= 1, batch size >= 2 and learning rate > 0")
+    model = model.to(device)
+    x_train = _to_tensor(prepared.x_train).to(device)
+    x_test = _to_tensor(prepared.x_test).to(device)
+    y_train = torch.as_tensor(prepared.y_train, dtype=torch.long, device=device)
+    y_test = torch.as_tensor(prepared.y_test, dtype=torch.long, device=device)
+    optimizers = {"rmsprop": torch.optim.RMSprop, "adam": torch.optim.Adam, "nadam": torch.optim.NAdam}
+    optimizer = optimizers[settings.optimizer](model.parameters(), lr=settings.learning_rate)
+    # WGN has no SNR replicas. Weight present classes equally without duplicating frames.
+    counts = torch.bincount(y_train, minlength=len(prepared.dataset.classes))
+    weights = torch.zeros(len(counts), dtype=torch.float32, device=device)
+    present = counts > 0
+    weights[present] = len(y_train) / (int(present.sum()) * counts[present].float())
+    criterion = nn.CrossEntropyLoss(weight=weights)
+    history = {key: [] for key in ("loss", "accuracy", "val_loss", "val_accuracy")}
+    for epoch in range(settings.epochs):
+        model.train()
+        permutation = torch.randperm(len(x_train), device=device)
+        batch_count = min(math.ceil(len(x_train) / settings.batch_size), len(x_train) // 2)
+        total_loss, correct, total_weight = 0.0, 0, 0.0
+        # Balanced chunk lengths avoid singleton batches, which BatchNorm cannot train on.
+        for indices in torch.tensor_split(permutation, batch_count):
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(x_train[indices])
+            loss = criterion(logits, y_train[indices])
+            loss.backward()
+            optimizer.step()
+            weight = float(weights[y_train[indices]].sum().item())
+            total_loss += loss.item() * weight
+            total_weight += weight
+            correct += int((logits.argmax(1) == y_train[indices]).sum().item())
+        model.eval()
+        with torch.no_grad():
+            logits = model(x_test)
+            validation_loss = criterion(logits, y_test).item()
+            validation_accuracy = float((logits.argmax(1) == y_test).float().mean().item())
+        history["loss"].append(total_loss / total_weight)
+        history["accuracy"].append(correct / len(x_train))
+        history["val_loss"].append(validation_loss)
+        history["val_accuracy"].append(validation_accuracy)
+        print(f"Epoch {epoch + 1}/{settings.epochs}: loss={history['loss'][-1]:.4f}, validation accuracy={validation_accuracy:.4f}")
+    model_id = uuid.uuid4().hex[:12]
+    save_model(model, model_id, prepared, cfg, min_snr_db)
+    _plot_history(history, model_id, cfg)
+    return model, model_id
 
 
 def evaluate_by_snr(
-    model: nn.Module,
-    model_id: str,
-    scaler,
-    cfg: Config,
+    model: nn.Module, model_id: str, prepared: PreparedData, cfg: Config,
     device: torch.device | None = None,
-) -> np.ndarray:
-    """Evaluate accuracy per modulation per SNR level."""
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    s = cfg.signals
-    t = cfg.training
-    model = model.to(device)
-    model.eval()
-
-    result = np.zeros((len(s.modulations_with_noise), len(t.all_snr)))
-
-    for i, mod in enumerate(t.feature_files):
-        print(f"Evaluating {mod.split('_')[0]} ...")
-        data = scipy.io.loadmat(str(cfg.paths.calculated_features / f"{mod}.mat"))
-        mod_data = data[s.mat_info[mod.split("_")[0]]]
-
-        for snr in t.all_snr:
-            x = mod_data[snr, :, list(cfg.features.used)]
-            x = scaler.transform(x)
-            x_t = _to_tensor(x).to(device)
-
-            with torch.no_grad():
-                preds = model(x_t).argmax(1).cpu().numpy()
-
-            true_label = s.labels[i]
-            result[i][snr] = accuracy_score([true_label] * len(preds), preds)
-
-    _plot_accuracy_by_snr(result, model_id, cfg)
-
-    scipy.io.savemat(
-        str(cfg.paths.figures / f"{model_id}_figure_data.mat"),
-        {"acc": result},
-    )
-    return result
+    selection: str = "test",
+) -> list[dict]:
+    """Report only held-out frames, with WGN separate from numeric SNR curves."""
+    device = device or next(model.parameters()).device
+    model.to(device).eval()
+    dataset = prepared.dataset
+    indices = prepared.test_indices
+    with torch.no_grad():
+        predictions = model(_to_tensor(prepared.x_test).to(device)).argmax(1).cpu().numpy()
+    labels, snrs = dataset.labels[indices], dataset.snr_db[indices]
+    rows = []
+    fig, axis = plt.subplots(figsize=(7, 4))
+    for label in np.unique(labels):
+        class_mask = labels == label
+        class_snrs = np.unique(snrs[class_mask & np.isfinite(snrs)])
+        accuracies = []
+        for snr in class_snrs:
+            mask = class_mask & (snrs == snr)
+            accuracy = float(np.mean(predictions[mask] == labels[mask]))
+            accuracies.append(accuracy * 100)
+            rows.append({"modulation": dataset.classes[label], "snr_db": float(snr), "count": int(mask.sum()), "accuracy": accuracy})
+        if len(class_snrs):
+            axis.plot(class_snrs, accuracies, marker="o", label=dataset.classes[label])
+        mask = class_mask & np.isnan(snrs)
+        if mask.any():
+            accuracy = float(np.mean(predictions[mask] == labels[mask]))
+            rows.append({"modulation": dataset.classes[label], "snr_db": None, "count": int(mask.sum()), "accuracy": accuracy})
+            print(f"{dataset.classes[label]} held-out accuracy (no SNR): {accuracy:.4f}")
+    axis.set(xlabel="SNR [dB]", ylabel="Accuracy (%)", ylim=(0, 100))
+    if axis.lines:
+        axis.legend()
+    cfg.paths.ensure_dirs()
+    report_id = model_id if selection == "test" else f"{model_id}-{selection}"
+    fig.savefig(cfg.paths.figures / f"accuracy-{report_id}.png", bbox_inches="tight")
+    plt.close(fig)
+    report = {
+        "model_id": model_id, "dataset_id": dataset.dataset_id, "split": "held_out",
+        "selection": selection, "sample_ids": dataset.sample_ids[indices].tolist(), "metrics": rows,
+    }
+    (cfg.paths.figures / f"evaluation-{report_id}.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    return rows
 
 
 def confusion_matrix(
-    model: nn.Module,
-    model_id: str,
-    x_test: np.ndarray,
-    y_test: np.ndarray,
-    cfg: Config,
+    model: nn.Module, model_id: str, x_test: np.ndarray, y_test: np.ndarray,
+    cfg: Config, classes: tuple[str, ...] | None = None,
 ) -> None:
-    """Generate and save a confusion matrix."""
-    device = next(model.parameters()).device
-    x_t = _to_tensor(x_test).to(device)
-    y_t = torch.tensor(y_test, dtype=torch.long).to(device)
-    _plot_confusion_matrix(model, x_t, y_t, model_id, cfg)
-
-
-# ---------------------------------------------------------------------------
-# Internal plotting helpers
-# ---------------------------------------------------------------------------
-
-
-def _plot_confusion_matrix(
-    model: nn.Module,
-    x: torch.Tensor,
-    y: torch.Tensor,
-    model_id: str,
-    cfg: Config,
-) -> None:
+    classes = classes or cfg.signals.modulations_with_noise
     model.eval()
     with torch.no_grad():
-        preds = model(x).argmax(1).cpu().numpy()
-    y_np = y.cpu().numpy()
-
-    n_classes = len(cfg.signals.modulations_with_noise)
-    cm = np.zeros((n_classes, n_classes), dtype=np.float64)
-    for t, p in zip(y_np, preds):
-        cm[t, p] += 1
-    cm_norm = np.around(cm / cm.sum(axis=1, keepdims=True), decimals=2)
-
-    df = pd.DataFrame(
-        cm_norm,
-        index=cfg.signals.modulations_with_noise,
-        columns=cfg.signals.modulations_with_noise,
-    )
-
-    plt.figure(figsize=(8, 4), dpi=150)
-    sns.heatmap(df, annot=True, cmap=plt.cm.get_cmap("Blues", 6))
-    plt.tight_layout()
-    plt.ylabel("True label")
-    plt.xlabel("Predicted label")
-    plt.title("Confusion Matrix")
-    plt.savefig(
-        cfg.paths.figures / f"cm-{model_id}.png",
-        bbox_inches="tight",
-        dpi=300,
-    )
-    plt.close()
-
-
-def _plot_history(
-    history: dict[str, list[float]],
-    model_id: str,
-    cfg: Config,
-) -> None:
-    epochs = range(1, len(history["loss"]) + 1)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
-
-    ax1.plot(epochs, history["accuracy"], label="Train")
-    ax1.plot(epochs, history["val_accuracy"], label="Test")
-    ax1.set_title("Model accuracy")
-    ax1.set_ylabel("Accuracy")
-    ax1.set_xlabel("Epoch")
-    ax1.legend(loc="best")
-
-    ax2.plot(epochs, history["loss"], label="Train")
-    ax2.plot(epochs, history["val_loss"], label="Test")
-    ax2.set_title("Model loss")
-    ax2.set_ylabel("Loss")
-    ax2.set_xlabel("Epoch")
-    ax2.legend(loc="best")
-
-    plt.tight_layout()
-    plt.savefig(
-        cfg.paths.figures / f"history-{model_id}.png",
-        bbox_inches="tight",
-        dpi=300,
-    )
+        predictions = model(_to_tensor(x_test).to(next(model.parameters()).device)).argmax(1).cpu().numpy()
+    matrix = np.zeros((len(classes), len(classes)), dtype=float)
+    np.add.at(matrix, (y_test, predictions), 1)
+    totals = matrix.sum(axis=1, keepdims=True)
+    matrix = np.divide(matrix, totals, out=np.zeros_like(matrix), where=totals != 0)
+    fig, axis = plt.subplots(figsize=(7, 5))
+    axis.imshow(matrix, cmap="Blues", vmin=0, vmax=1)
+    axis.set(xticks=range(len(classes)), yticks=range(len(classes)), xticklabels=classes,
+             yticklabels=classes, xlabel="Predicted label", ylabel="True label", title="Held-out confusion matrix")
+    for row in range(len(classes)):
+        for column in range(len(classes)):
+            axis.text(column, row, f"{matrix[row, column]:.2f}", ha="center", va="center")
+    fig.savefig(cfg.paths.figures / f"cm-{model_id}.png", bbox_inches="tight")
     plt.close(fig)
 
 
-def _plot_accuracy_by_snr(
-    result: np.ndarray,
-    model_id: str,
-    cfg: Config,
-) -> None:
-    plt.figure(figsize=(6, 3), dpi=300)
-    plt.ylabel("Accuracy (%)")
-    plt.xlabel("SNR [dB]")
-    plt.xticks(
-        range(len(cfg.training.all_snr)),
-        [cfg.signals.snr_values[i] for i in cfg.training.all_snr],
-    )
-    for i, mod in enumerate(cfg.signals.modulations_with_noise):
-        plt.plot(result[i] * 100, label=mod)
-    plt.legend(loc="best")
-    plt.savefig(
-        cfg.paths.figures / f"accuracy-{model_id}.png",
-        bbox_inches="tight",
-        dpi=300,
-    )
-    plt.close()
+def _plot_history(history: dict[str, list[float]], model_id: str, cfg: Config) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    for axis, metric in zip(axes, ("accuracy", "loss")):
+        epochs = range(1, len(history[metric]) + 1)
+        axis.plot(epochs, history[metric], label="Train")
+        axis.plot(epochs, history[f"val_{metric}"], label="Held-out")
+        axis.set(xlabel="Epoch", ylabel=metric.capitalize())
+        axis.legend()
+    fig.savefig(cfg.paths.figures / f"history-{model_id}.png", bbox_inches="tight")
+    plt.close(fig)

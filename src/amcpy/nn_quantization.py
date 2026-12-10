@@ -1,146 +1,129 @@
-"""Fixed-point quantization of neural network weights for ARM deployment.
-
-Converts floating-point weights/biases into Q-format integers suitable
-for microcontrollers with 16-bit fixed-point arithmetic.
-"""
+"""Export a calibrated, BatchNorm-folded inference graph as signed int16."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import copy
+import json
 
 import numpy as np
 import scipy.io
 import torch
+from torch import nn
 
 from amcpy.config import Config
 
-# Q-format ranges (M integer bits, N fractional bits, total 16-bit)
-_Q_RANGE: dict[str, tuple[float, float]] = {}
-_RESOLUTION: list[float] = []
-
-for _M in range(0, 7):
-    _N = 15 - _M
-    _key = f"Q{_M}.{_N}"
-    _Q_RANGE[_key] = (-(2 ** (_M - 1)), 2 ** (_M - 1) - 2 ** (-_N))
-    _RESOLUTION.append(2 ** (-_N))
+# M excludes the sign bit; M + N + 1 = 16.
+_Q_RANGE = {
+    f"Q{m}.{15 - m}": (-float(2**m), float(2**m - 2 ** (m - 15)))
+    for m in range(16)
+}
 
 
 def _find_best_q_format(min_val: float, max_val: float) -> str:
-    """Return the narrowest Q-format that can represent [min_val, max_val]."""
-    for key in [
-        "Q0.15",
-        "Q1.14",
-        "Q2.13",
-        "Q3.12",
-        "Q4.11",
-        "Q5.10",
-        "Q6.9",
-    ]:
-        lo, hi = _Q_RANGE[key]
-        if min_val >= lo and max_val <= hi:
-            return key
-    return "Q6.9"  # fallback — widest range
+    """Choose maximum fractional precision without saturation."""
+    if not np.isfinite([min_val, max_val]).all() or min_val > max_val:
+        raise ValueError("Quantization requires a finite, ordered range")
+    for name, (lo, hi) in _Q_RANGE.items():
+        if lo <= min_val and max_val <= hi:
+            return name
+    raise ValueError(f"Range [{min_val}, {max_val}] exceeds signed int16 Q formats")
 
 
-def _quantize_tensor(
-    tensor: torch.Tensor,
-    q_format: str,
-) -> np.ndarray:
-    """Quantize a float tensor to int16 using the given Q-format."""
+def _quantize_tensor(tensor: torch.Tensor, q_format: str) -> np.ndarray:
+    values = tensor.detach().cpu().to(torch.float64).numpy()
     lo, hi = _Q_RANGE[q_format]
-    scale = 2 ** int(q_format.split(".")[1])  # 2^N
-    clamped = torch.clamp(tensor, lo, hi)
-    quantized = torch.round(clamped * scale).to(torch.int16)
-    return quantized.numpy()
+    if not np.isfinite(values).all() or np.any(values < lo) or np.any(values > hi):
+        raise ValueError(f"Tensor exceeds {q_format}; saturation is not allowed")
+    scale = 2 ** int(q_format.split(".")[1])
+    return np.rint(values * scale).astype(np.int16)
+
+
+def _fold_inference_layers(model: nn.Module) -> nn.Sequential:
+    """Copy the supported sequential classifier and fold adjacent Linear/BN."""
+    copied = copy.deepcopy(model).cpu().eval()
+    sequence = copied if isinstance(copied, nn.Sequential) else getattr(copied, "layers", None)
+    if not isinstance(sequence, nn.Sequential):
+        raise ValueError("Quantization requires a sequential classifier")
+    layers: list[nn.Module] = []
+    for layer in sequence:
+        if isinstance(layer, nn.BatchNorm1d):
+            if not layers or not isinstance(layers[-1], nn.Linear):
+                raise ValueError("BatchNorm must immediately follow Linear")
+            layers[-1] = torch.nn.utils.fusion.fuse_linear_bn_eval(layers[-1], layer)
+        elif isinstance(layer, nn.Dropout):
+            continue
+        elif isinstance(layer, (nn.Linear, nn.ReLU, nn.Tanh, nn.Sigmoid, nn.Identity)):
+            layers.append(layer)
+        else:
+            raise ValueError(f"Unsupported deployment operation: {type(layer).__name__}")
+    if not layers or not any(isinstance(layer, nn.Linear) for layer in layers):
+        raise ValueError("Quantization requires at least one Linear layer")
+    return nn.Sequential(*layers).eval()
 
 
 def quantize(
-    model: torch.nn.Module,
-    sample_input: np.ndarray,
-    cfg: Config,
+    model: nn.Module, sample_input: np.ndarray, cfg: Config
 ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-    """Quantize all linear layers of a trained model.
+    """Export weights, biases and graph metadata calibrated on scaled inputs.
 
-    Parameters
-    ----------
-    model : nn.Module
-        Trained PyTorch model.
-    sample_input : np.ndarray
-        Representative input data used to determine activation ranges.
-    cfg : Config
-        Project configuration.
-
-    Returns
-    -------
-    save_dict : dict
-        ``{"weights": ..., "biases": ...}`` — flattened int16 arrays.
-    info_dict : dict
-        Q-format strings for each layer's weights, biases, inputs, and outputs.
+    Calibration describes observed floating-point ranges, not a guarantee for
+    unseen inputs or fixed-point firmware accuracy. The original model is intact.
     """
-    # Collect all Linear layers
-    linear_layers = [m for m in model.modules() if isinstance(m, torch.nn.Linear)]
-
-    # Determine weight/bias ranges
-    max_w, max_b = [], []
-    min_w, min_b = [], []
-    for layer in linear_layers:
-        w = layer.weight.data
-        b = layer.bias.data
-        max_w.append(float(w.max()))
-        max_b.append(float(b.max()))
-        min_w.append(float(w.min()))
-        min_b.append(float(b.min()))
-
-    # Best Q-format per layer
+    graph = _fold_inference_layers(model)
+    x = torch.as_tensor(np.asarray(sample_input), dtype=torch.float32)
+    if x.ndim != 2 or not x.numel() or not torch.isfinite(x).all():
+        raise ValueError("Calibration input must be a nonempty finite 2D array")
     info: dict[str, str] = {}
-    for n in range(len(max_w)):
-        info[f"Layer {n + 1} weights"] = _find_best_q_format(min_w[n], max_w[n])
-        info[f"Layer {n + 1} biases"] = _find_best_q_format(min_b[n], max_b[n])
-
-    # Input Q-format
-    info["Input"] = _find_best_q_format(
-        float(np.min(sample_input)), float(np.max(sample_input))
-    )
-
-    # Forward-pass to determine output ranges per layer
-    x = torch.from_numpy(sample_input).float()
+    weights, biases, operations = [], [], []
+    info["Input"] = _find_best_q_format(float(x.min()), float(x.max()))
+    current_format = info["Input"]
+    linear_index = 0
+    weight_offset = bias_offset = 0
     with torch.no_grad():
-        for n, layer in enumerate(linear_layers):
+        for layer in graph:
+            operation = {"operation": type(layer).__name__, "input_q_format": current_format}
+            if isinstance(layer, nn.Linear):
+                linear_index += 1
+                prefix = f"Layer {linear_index}"
+                bias = layer.bias if layer.bias is not None else torch.zeros(layer.out_features)
+                qw = _find_best_q_format(float(layer.weight.min()), float(layer.weight.max()))
+                qb = _find_best_q_format(float(bias.min()), float(bias.max()))
+                info[f"{prefix} weights"] = qw
+                info[f"{prefix} biases"] = qb
+                info[f"{prefix} inputs"] = current_format
+                w = _quantize_tensor(layer.weight, qw).T.flatten()
+                b = _quantize_tensor(bias, qb).flatten()
+                weights.append(w)
+                biases.append(b)
+                operation.update(
+                    weight_shape=list(layer.weight.shape), bias_shape=list(bias.shape),
+                    weight_offset=weight_offset, bias_offset=bias_offset,
+                    weight_q_format=qw, bias_q_format=qb,
+                )
+                weight_offset += w.size
+                bias_offset += b.size
             x = layer(x)
-            info[f"Layer {n + 1} outputs"] = _find_best_q_format(0.0, float(x.max()))
-
-    # Quantize each layer
-    quantized_weights = []
-    quantized_biases = []
-    for n, layer in enumerate(linear_layers):
-        qw = info[f"Layer {n + 1} weights"]
-        qb = info[f"Layer {n + 1} biases"]
-
-        w_q = _quantize_tensor(layer.weight.data, qw)
-        b_q = _quantize_tensor(layer.bias.data, qb)
-
-        # Log quantization error
-        w_deq = w_q.astype(np.float32) / (2 ** int(qw.split(".")[1]))
-        b_deq = b_q.astype(np.float32) / (2 ** int(qb.split(".")[1]))
-        print(
-            f"Layer {n + 1} max weight error: "
-            f"{float(np.max(np.abs(layer.weight.numpy() - w_deq))):.3g}"
-        )
-        print(
-            f"Layer {n + 1} max bias error:   "
-            f"{float(np.max(np.abs(layer.bias.numpy() - b_deq))):.3g}"
-        )
-
-        # Flatten and store
-        quantized_weights.append(w_q.T.flatten())
-        quantized_biases.append(b_q.flatten())
-
-    all_weights = np.concatenate(quantized_weights)
-    all_biases = np.concatenate(quantized_biases)
-
-    save_dict = {"weights": all_weights, "biases": all_biases}
-    scipy.io.savemat(
-        str(cfg.paths.arm_data / "w_and_b.mat"),
-        save_dict,
-    )
+            current_format = _find_best_q_format(float(x.min()), float(x.max()))
+            operation.update(output_q_format=current_format,
+                             calibrated_min=float(x.min()), calibrated_max=float(x.max()))
+            operations.append(operation)
+            if isinstance(layer, nn.Linear):
+                info[f"Layer {linear_index} outputs"] = current_format
+    metadata = {
+        "schema_version": 1,
+        "dtype": "int16",
+        "q_convention": "M excludes sign bit; M + N + 1 = 16; value = integer / 2**N",
+        "weight_storage": "Each (out_features, in_features) weight is transposed then flattened in C order",
+        "batch_norm_folded": True,
+        "dropout_removed": True,
+        "output": "logits",
+        "firmware_validated": False,
+        "calibration_samples": int(sample_input.shape[0]),
+        "operations": operations,
+        "q_formats": info,
+    }
+    save_dict = {"weights": np.concatenate(weights), "biases": np.concatenate(biases)}
+    cfg.paths.arm_data.mkdir(parents=True, exist_ok=True)
+    scipy.io.savemat(str(cfg.paths.arm_data / "w_and_b.mat"), save_dict)
+    (cfg.paths.arm_data / "w_and_b.json").write_text(json.dumps(metadata, indent=2) + "\n")
     return save_dict, info

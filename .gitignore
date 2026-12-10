@@ -6,7 +6,10 @@
 /old/
 /venv/
 .venv/
+.venv-linux/
 /wandb/
+/datasets/
+/runs/
 .idea/
 __pycache__/
 .pytest_cache/

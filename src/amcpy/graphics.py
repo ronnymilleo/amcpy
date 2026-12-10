@@ -1,212 +1,112 @@
-"""Visualisation of extracted features — mean curves, error bars, and multi-frame plots.
-
-Uses matplotlib's built-in mathtext renderer (no LaTeX installation required).
-"""
+"""Plot extracted features using the SNR and class metadata in the dataset."""
 
 from __future__ import annotations
 
-import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_hex
 import numpy as np
-import plotly.express as px
 import plotly.graph_objects as go
-import scipy.io
 from plotly.subplots import make_subplots
 
 from amcpy.config import Config
-
-# Use matplotlib's built-in math renderer (no LaTeX needed)
-plt.rcParams.update(
-    {
-        "text.usetex": False,
-        "mathtext.fontset": "dejavusans",
-    }
-)
-
-_COLORS = ["#2F8000", "#DEAA0B", "#FF3300", "#AD00E6", "#0066FF"]
+from amcpy.dataset import FeatureDataset, load_features
 
 
-# ---------------------------------------------------------------------------
-# Data loading
-# ---------------------------------------------------------------------------
+def _feature_columns(data: FeatureDataset, cfg: Config) -> list[int]:
+    """Resolve public, one-based feature IDs against the saved column order."""
+    if not cfg.features.used:
+        raise ValueError("Select at least one feature to plot")
+    try:
+        return [data.feature_ids.index(fid) for fid in cfg.features.used]
+    except ValueError as exc:
+        raise ValueError("Requested plotting features are missing from the dataset") from exc
 
 
-def _load_data(cfg: Config) -> np.ndarray:
-    """Load all modulation feature matrices into a stacked array.
-
-    Returns
-    -------
-    np.ndarray
-        Shape ``(n_modulations, n_snr, n_frames, n_used_features)``.
-    """
-    all_data = []
-    for mod in cfg.signals.modulations:
-        path = cfg.paths.calculated_features / f"{mod}_features.mat"
-        f = scipy.io.loadmat(str(path))
-        all_data.append(f[cfg.signals.mat_info[mod]][:, :, list(cfg.features.used)])
-    return np.array(all_data)
+def _series(data: FeatureDataset, column: int):
+    """Yield statistics only for class/SNR combinations actually present."""
+    for label, name in enumerate(data.classes):
+        class_mask = data.labels == label
+        snrs = np.unique(data.snr_db[class_mask & np.isfinite(data.snr_db)])
+        if snrs.size:
+            samples = [data.values[class_mask & (data.snr_db == snr), column] for snr in snrs]
+            yield name, snrs, np.array([np.mean(x) for x in samples]), np.array([np.std(x) for x in samples])
 
 
-def _compute_stats(data: np.ndarray, cfg: Config) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-SNR mean and standard deviation across frames."""
-    n_mods = len(cfg.signals.modulations)
-    n_snr = len(cfg.training.plotting_snr)
-    n_ft = cfg.features.num_used
-    mean = np.zeros((n_mods, n_snr, 1, n_ft))
-    stddev = np.zeros_like(mean)
-    for i in range(n_mods):
-        for j in range(n_snr):
-            for k in range(n_ft):
-                mean[i, j, 0, k] = np.mean(data[i, j, :, k])
-                stddev[i, j, 0, k] = np.std(data[i, j, :, k])
-    return mean, stddev
+def _without_snr(data: FeatureDataset, column: int):
+    """Keep noise and other SNR-independent samples on a categorical axis."""
+    names, means, deviations = [], [], []
+    for label, name in enumerate(data.classes):
+        mask = (data.labels == label) & np.isnan(data.snr_db)
+        if np.any(mask):
+            values = data.values[mask, column]
+            names.append(name)
+            means.append(float(np.mean(values)))
+            deviations.append(float(np.std(values)))
+    return names, means, deviations
 
 
-def _snr_axis(cfg: Config) -> np.ndarray:
-    """Generate SNR x-axis values."""
-    snr_vals = np.linspace(-10, 20, len(cfg.training.plotting_snr))
-    x = np.zeros((len(cfg.signals.modulations), len(cfg.training.plotting_snr)))
-    for i in range(len(cfg.signals.modulations)):
-        x[i, :] = snr_vals
-    return x
+def _save_curves(data: FeatureDataset, cfg: Config, columns: list[int]) -> None:
+    for fid, column in zip(cfg.features.used, columns):
+        series = list(_series(data, column))
+        for errorbars, suffix in [(False, "mean"), (True, "err")]:
+            if not series:
+                continue
+            fig, ax = plt.subplots(figsize=(6.4, 3.6))
+            for name, snrs, means, deviations in series:
+                if errorbars:
+                    ax.errorbar(snrs, means, yerr=deviations, marker="o", label=name)
+                else:
+                    ax.plot(snrs, means, marker="o", label=name)
+            ax.set_xlabel("SNR [dB]")
+            ax.set_ylabel(cfg.features.names[fid])
+            ax.legend()
+            fig.savefig(cfg.paths.feature_figures / f"ft{fid}_{suffix}.png", dpi=300, bbox_inches="tight")
+            plt.close(fig)
+        names, means, deviations = _without_snr(data, column)
+        if names:
+            fig, ax = plt.subplots(figsize=(6.4, 3.6))
+            ax.bar(names, means, yerr=deviations, capsize=4)
+            ax.set_xlabel("Class (SNR not applicable)")
+            ax.set_ylabel(cfg.features.names[fid])
+            fig.savefig(cfg.paths.feature_figures / f"ft{fid}_no_snr.png", dpi=300, bbox_inches="tight")
+            plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
-# Plots
-# ---------------------------------------------------------------------------
-
-
-def plot_means(
-    snr_axis_vals: np.ndarray,
-    data_axis: np.ndarray,
-    cfg: Config,
-    save: bool = True,
-) -> None:
-    """Plot mean feature curves per modulation (PNG)."""
-    for n in range(cfg.features.num_used):
-        plt.figure(num=n, figsize=(6.4, 3.6), dpi=300)
-        for i, mod in enumerate(cfg.signals.modulations):
-            plt.plot(
-                snr_axis_vals[i, :],
-                data_axis[i, :, 0, n],
-                _COLORS[i],
-                linewidth=1.0,
-                antialiased=True,
-            )
-        plt.xlabel("SNR [dB]")
-        plt.xticks(snr_axis_vals[0, :], cfg.signals.snr_values.values())
-        plt.ylabel(cfg.features.used_names[n], rotation=0, fontsize=15, labelpad=20)
-        plt.legend(cfg.signals.modulations)
-
-        if save:
-            fname = f"ft{cfg.features.used[n]}_mean.png"
-            plt.savefig(
-                cfg.paths.feature_figures / fname,
-                dpi=300,
-                bbox_inches="tight",
-            )
-            plt.close()
-        else:
-            plt.show()
-
-
-def plot_errorbars(
-    snr_axis_vals: np.ndarray,
-    mean: np.ndarray,
-    stddev: np.ndarray,
-    cfg: Config,
-    save: bool = True,
-) -> None:
-    """Plot mean ± stddev for each feature."""
-    for n in range(cfg.features.num_used):
-        plt.figure(num=n, figsize=(6.4, 3.6), dpi=300)
-        for i in range(len(cfg.signals.modulations)):
-            plt.errorbar(
-                snr_axis_vals[i, :],
-                mean[i, :, 0, n],
-                yerr=stddev[i, :, 0, n],
-                color=_COLORS[i],
-                linewidth=1.0,
-            )
-        plt.xlabel("SNR [dB]")
-        plt.xticks(snr_axis_vals[0, :], cfg.signals.snr_values.values())
-        plt.ylabel(cfg.features.used_names[n], rotation=0, fontsize=15, labelpad=20)
-        plt.legend(cfg.signals.modulations)
-
-        if save:
-            fname = f"ft{cfg.features.used[n]}_err.png"
-            plt.savefig(
-                cfg.paths.feature_figures / fname,
-                dpi=300,
-                bbox_inches="tight",
-            )
-            plt.close()
-        else:
-            plt.show()
-
-
-def generate_html_plot(
-    snr_axis_vals: np.ndarray,
-    data_axis: np.ndarray,
-    cfg: Config,
-    save: bool = True,
-) -> None:
-    """Generate an interactive HTML plot with all features in subplots."""
-    n_ft = cfg.features.num_used
-    fig = make_subplots(
-        rows=(n_ft + 4) // 5,
-        cols=min(5, n_ft),
-        subplot_titles=cfg.features.used_names,
-    )
-    rows, cols = 1, 1
-    for ft in range(n_ft):
-        if cols == 6:
-            rows += 1
-            cols = 1
-        for label, signal in enumerate(cfg.signals.modulations):
-            show = ft == 0
-            fig.add_trace(
-                go.Scatter(
-                    x=snr_axis_vals[label, :],
-                    y=data_axis[label, :, 0, ft],
-                    legendgroup=signal,
-                    name=signal,
-                    showlegend=show,
-                    line=dict(color=px.colors.qualitative.Plotly[label]),
-                ),
-                row=rows,
-                col=cols,
-            )
-        cols += 1
-
-    fig.update_layout(
-        width=1920,
-        height=1080,
-        legend=dict(
-            orientation="h",
-            yanchor="auto",
-            y=1.05,
-            xanchor="auto",
-            x=0,
-            title="Modulation",
-        ),
-    )
-
-    if save:
-        fig.write_html(str(cfg.paths.feature_figures / "all_plots.html"))
-    else:
-        fig.show()
+def _save_html(data: FeatureDataset, cfg: Config, columns: list[int]) -> None:
+    cols = min(3, len(columns))
+    fig = make_subplots(rows=(len(columns) + cols - 1) // cols, cols=cols, subplot_titles=cfg.features.used_names)
+    noise = make_subplots(rows=(len(columns) + cols - 1) // cols, cols=cols, subplot_titles=cfg.features.used_names)
+    has_noise = False
+    seen_classes = set()
+    colors = [to_hex(color) for color in plt.rcParams["axes.prop_cycle"].by_key()["color"]]
+    for index, column in enumerate(columns):
+        row, col = index // cols + 1, index % cols + 1
+        for name, snrs, means, deviations in _series(data, column):
+            fig.add_trace(go.Scatter(
+                x=snrs, y=means, error_y=dict(type="data", array=deviations),
+                mode="lines+markers", name=name, legendgroup=name,
+                showlegend=name not in seen_classes,
+                line=dict(color=colors[data.classes.index(name) % len(colors)]),
+            ), row=row, col=col)
+            seen_classes.add(name)
+        fig.update_xaxes(title_text="SNR [dB]", row=row, col=col)
+        names, means, deviations = _without_snr(data, column)
+        if names:
+            has_noise = True
+            noise.add_trace(go.Bar(x=names, y=means, error_y=dict(type="data", array=deviations), showlegend=False), row=row, col=col)
+            noise.update_xaxes(title_text="Class (SNR not applicable)", row=row, col=col)
+    fig.update_layout(title="Feature means and standard deviations by SNR")
+    fig.write_html(str(cfg.paths.feature_figures / "all_plots.html"))
+    if has_noise:
+        noise.update_layout(title="SNR-independent feature means and standard deviations")
+        noise.write_html(str(cfg.paths.feature_figures / "no_snr_plots.html"))
 
 
 def run_plots(cfg: Config) -> None:
-    """Execute all visualisation routines."""
+    """Save PNG and interactive HTML plots for the available dataset samples."""
+    data = load_features(cfg)
+    columns = _feature_columns(data, cfg)
     cfg.paths.ensure_dirs()
-    data = _load_data(cfg)
-    snr_arr = _snr_axis(cfg)
-    mean_arr, stddev_arr = _compute_stats(data, cfg)
-
-    plot_means(snr_arr, mean_arr, cfg, save=True)
-    plot_errorbars(snr_arr, mean_arr, stddev_arr, cfg, save=True)
-    generate_html_plot(snr_arr, mean_arr, cfg, save=True)
-
+    _save_curves(data, cfg, columns)
+    _save_html(data, cfg, columns)
     print("All plots generated!")

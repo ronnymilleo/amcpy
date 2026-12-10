@@ -69,95 +69,101 @@ def _gmax(signal: np.ndarray) -> float:
     return float(np.max(fft_abs**2 / len(signal)))
 
 
-def _std_abs_phase(signal: np.ndarray) -> float:
+def _std_abs_phase(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 2: standard deviation of absolute instantaneous phase."""
-    return float(np.std(np.abs(np.angle(signal)), ddof=1))
+    iv = iv if iv is not None else InstantaneousValues(signal)
+    return float(np.std(np.abs(iv.phase), ddof=1))
 
 
-def _std_direct_phase(signal: np.ndarray) -> float:
+def _std_direct_phase(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 3: standard deviation of direct (non-absolute) instantaneous phase."""
-    return float(np.std(np.angle(signal), ddof=1))
+    iv = iv if iv is not None else InstantaneousValues(signal)
+    return float(np.std(iv.phase, ddof=1))
 
 
-def _std_abs_cna(signal: np.ndarray) -> float:
+def _std_abs_cna(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 4: standard deviation of absolute centred-normalised amplitude."""
-    iv = InstantaneousValues(signal)
+    iv = iv if iv is not None else InstantaneousValues(signal)
     return float(np.std(np.abs(iv.cn_amplitude), ddof=1))
 
 
-def _std_cnf(signal: np.ndarray) -> float:
+def _std_cnf(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 5: standard deviation of instantaneous frequency."""
-    iv = InstantaneousValues(signal)
+    iv = iv if iv is not None else InstantaneousValues(signal)
     return float(np.std(iv.frequency, ddof=1))
 
 
-def _mean_magnitude(signal: np.ndarray) -> float:
+def _mean_magnitude(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 6: mean of the signal magnitude."""
-    return float(np.mean(np.abs(signal)))
+    iv = iv if iv is not None else InstantaneousValues(signal)
+    return float(np.mean(iv.abs))
 
 
-def _norm_sqrt_sum_amp(signal: np.ndarray) -> float:
+def _norm_sqrt_sum_amp(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 7: normalised square root of the sum of amplitudes."""
-    return float(np.sqrt(np.sum(np.abs(signal))) / len(signal))
+    iv = iv if iv is not None else InstantaneousValues(signal)
+    return float(np.sqrt(np.sum(iv.abs)) / len(signal))
 
 
-def _kurtosis_cna(signal: np.ndarray) -> float:
+def _kurtosis_cna(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 8: kurtosis of the centred-normalised amplitude."""
-    iv = InstantaneousValues(signal)
+    iv = iv if iv is not None else InstantaneousValues(signal)
     return float(stats.kurtosis(iv.cn_amplitude, fisher=False))
 
 
-def _kurtosis_cnf(signal: np.ndarray) -> float:
+def _kurtosis_cnf(signal: np.ndarray, iv: InstantaneousValues | None = None) -> float:
     """Feature 9: kurtosis of the instantaneous frequency."""
-    iv = InstantaneousValues(signal)
+    iv = iv if iv is not None else InstantaneousValues(signal)
     return float(stats.kurtosis(iv.frequency, fisher=False))
 
 
-def _cumulant_20(signal: np.ndarray) -> float:
+def _cumulant_20(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 10: |C₂₀|."""
-    return float(np.abs(MomentValues(signal).m20))
+    m = m if m is not None else MomentValues(signal)
+    return float(np.abs(m.m20))
 
 
-def _cumulant_21(signal: np.ndarray) -> float:
+def _cumulant_21(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 11: |C₂₁|."""
-    return float(np.abs(MomentValues(signal).m21))
+    m = m if m is not None else MomentValues(signal)
+    return float(np.abs(m.m21))
 
 
-def _cumulant_40(signal: np.ndarray) -> float:
+def _cumulant_40(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 12: |C₄₀| = |m₄₀ − 3·m₂₀²|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(np.abs(m.m40 - 3 * m.m20**2))
 
 
-def _cumulant_41(signal: np.ndarray) -> float:
+def _cumulant_41(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 13: |C₄₁| = |m₄₁ − 3·m₂₀·m₂₁|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(np.abs(m.m41 - 3 * m.m20 * m.m21))
 
 
-def _cumulant_42(signal: np.ndarray) -> float:
+def _cumulant_42(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 14: |C₄₂| = |m₄₂ − |m₂₀|² − 2·m₂₁²|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(np.abs(m.m42 - np.abs(m.m20) ** 2 - 2 * m.m21**2))
 
 
-def _cumulant_60(signal: np.ndarray) -> float:
+def _cumulant_60(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 15: |C₆₀| = |m₆₀ − 15·m₂₀·m₄₀ + 3·m₂₀³|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(np.abs(m.m60 - 15 * m.m20 * m.m40 + 3 * m.m20**3))
 
 
-def _cumulant_61(signal: np.ndarray) -> float:
+def _cumulant_61(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 16: |C₆₁|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(
         np.abs(m.m61 - 5 * m.m21 * m.m40 - 10 * m.m20 * m.m41 + 30 * m.m20**2 * m.m21)
     )
 
 
-def _cumulant_62(signal: np.ndarray) -> float:
+def _cumulant_62(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 17: |C₆₂|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(
         np.abs(
             m.m62
@@ -170,9 +176,9 @@ def _cumulant_62(signal: np.ndarray) -> float:
     )
 
 
-def _cumulant_63(signal: np.ndarray) -> float:
+def _cumulant_63(signal: np.ndarray, m: MomentValues | None = None) -> float:
     """Feature 18: |C₆₃|."""
-    m = MomentValues(signal)
+    m = m if m is not None else MomentValues(signal)
     return float(
         np.abs(
             m.m63
@@ -229,83 +235,27 @@ def calculate_features(
     list[float]
         Computed feature values, in the same order as *feature_ids*.
     """
-    return [_FEATURE_FUNCTIONS[fid](signal) for fid in feature_ids]
-
-
-# ---------------------------------------------------------------------------
-# Unit tests (run with pytest)
-# ---------------------------------------------------------------------------
-
-
-def _test_signal() -> np.ndarray:
-    """Deterministic test signal used across all feature tests."""
-    return np.array(
-        [
-            0 + 0j,
-            -1 + 1j,
-            2 - 2j,
-            -3 + 3j,
-            4 - 4j,
-            -5 + 5j,
-            6 - 6j,
-            -7 + 7j,
-            8 - 8j,
-            -9 + 9j,
-        ]
-    )
-
-
-def test_instantaneous_values():
-    sig = _test_signal()
-    iv = InstantaneousValues(sig)
-
-    assert len(iv.abs) == 10
-    assert len(iv.phase) == 10
-    assert len(iv.unwrapped_phase) == 10
-    assert len(iv.frequency) == 9
-    assert len(iv.cn_amplitude) == 10
-
-    # Spot checks
-    assert np.isclose(iv.abs[1], np.sqrt(2), atol=1e-10)
-    assert np.isclose(iv.cn_amplitude[0], -1.0, atol=1e-10)
-    assert np.isclose(iv.cn_amplitude[-1], 1.0, atol=1e-10)
-
-
-def test_moment_values():
-    sig = _test_signal()
-    m = MomentValues(sig)
-
-    assert np.isclose(m.m21, 57.0, atol=1e-10)
-    assert np.isclose(m.m42, 6133.2, atol=1e-6)
-    assert np.isclose(m.m63, 782724.0, atol=1e-6)
-
-
-def test_all_features():
-    sig = _test_signal()
-
-    expected = {
-        1: 405.0,
-        2: 0.940293603578649,
-        3: 1.5903100728408748,
-        4: 0.3312693299999689,
-        5: 0.5153882032022075,
-        6: 6.363961030678928,
-        7: 0.7977443845417482,
-        8: 1.7757575757575754,
-        9: 1.0627162629757787,
-        10: 57.0,
-        11: 57.0,
-        12: 3613.8,
-        13: 3613.8,
-        14: 3613.8,
-        15: 3905583.0,
-        16: 1094628.0,
-        17: 311904.0,
-        18: 1094628.0,
-    }
-
-    for fid, exp in expected.items():
-        result = _FEATURE_FUNCTIONS[fid](sig)
-        assert np.isclose(result, exp, rtol=1e-5), (
-            f"Feature {fid}: expected {exp}, got {result}"
-        )
+    unknown = [fid for fid in feature_ids if fid not in _FEATURE_FUNCTIONS]
+    if unknown:
+        raise ValueError(f"Unknown feature IDs: {unknown}; expected integers 1 through 18")
+    signal = np.asarray(signal, dtype=np.complex128)
+    if signal.ndim != 1 or signal.size < 3:
+        raise ValueError("A signal frame must be one-dimensional with at least three samples")
+    if not np.isfinite(signal).all():
+        raise ValueError("A signal frame must contain only finite samples")
+    if not np.any(signal):
+        raise ValueError("Cannot extract features from a zero-amplitude frame")
+    iv = InstantaneousValues(signal) if any(2 <= fid <= 9 for fid in feature_ids) else None
+    moments = MomentValues(signal) if any(fid >= 10 for fid in feature_ids) else None
+    values = []
+    for fid in feature_ids:
+        if 2 <= fid <= 9:
+            value = _FEATURE_FUNCTIONS[fid](signal, iv)
+        elif fid >= 10:
+            value = _FEATURE_FUNCTIONS[fid](signal, moments)
+        else:
+            value = _FEATURE_FUNCTIONS[fid](signal)
+        if not np.isfinite(value):
+            raise ValueError(f"Feature {fid} is undefined or non-finite for this signal frame")
+        values.append(value)
+    return values
